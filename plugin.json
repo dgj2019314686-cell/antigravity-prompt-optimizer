@@ -1,0 +1,18 @@
+{
+  "name": "prompt-optimizer",
+  "displayName": "Prompt Optimizer",
+  "version": "0.1.0",
+  "description": "Refine draft prompts with Antigravity's built-in models via a sidebar UI panel or skill — Fast mode (current files + draft) or Deep mode (historical conversations + files + draft), ready to review, edit, and send.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "GuoJun Ding",
+    "url": "https://github.com/dgj2019314686-cell"
+  },
+  "homepage": "https://github.com/dgj2019314686-cell/antigravity-prompt-optimizer",
+  "repository": "https://github.com/dgj2019314686-cell/antigravity-prompt-optimizer",
+  "suggestedPrompts": [
+    "打开 Prompt Optimizer 侧边栏优化提示词",
+    "帮我用快速模式优化这条提示词：给登录页加个暗黑模式切换",
+    "帮我结合这个项目的历史对话，深度优化一下我接下来的开发需求"
+  ]
+}

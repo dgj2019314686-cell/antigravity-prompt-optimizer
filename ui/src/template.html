@@ -1,0 +1,868 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Prompt Optimizer</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-primary: var(--color-background-primary, #ffffff);
+      --bg-secondary: var(--color-background-secondary, #f6f7fa);
+      --bg-tertiary: var(--color-background-tertiary, #eceef4);
+      --bg-info: var(--color-background-info, rgba(99, 102, 241, 0.11));
+      --bg-warning: var(--color-background-warning, rgba(217, 119, 6, 0.12));
+      --bg-success: var(--color-background-success, rgba(22, 163, 74, 0.12));
+      --text-primary: var(--color-text-primary, #14171f);
+      --text-secondary: var(--color-text-secondary, #525866);
+      --text-tertiary: var(--color-text-tertiary, #868c98);
+      --text-info: var(--color-text-info, #4f46e5);
+      --text-warning: var(--color-text-warning, #b45309);
+      --text-success: var(--color-text-success, #15803d);
+      --border-primary: var(--color-border-primary, #d5d9e2);
+      --border-secondary: var(--color-border-secondary, #e6e8ef);
+      --ring-primary: var(--color-ring-primary, #6366f1);
+      --accent-grad: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+      --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --font-sans-eff: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-primary: var(--color-background-primary, #12141a);
+        --bg-secondary: var(--color-background-secondary, #191c24);
+        --bg-tertiary: var(--color-background-tertiary, #222632);
+        --bg-info: var(--color-background-info, rgba(129, 140, 248, 0.16));
+        --bg-warning: var(--color-background-warning, rgba(251, 191, 36, 0.14));
+        --bg-success: var(--color-background-success, rgba(74, 222, 128, 0.14));
+        --text-primary: var(--color-text-primary, #f1f3f7);
+        --text-secondary: var(--color-text-secondary, #a0a7b5);
+        --text-tertiary: var(--color-text-tertiary, #6d7485);
+        --text-info: var(--color-text-info, #818cf8);
+        --text-warning: var(--color-text-warning, #fbbf24);
+        --text-success: var(--color-text-success, #4ade80);
+        --border-primary: var(--color-border-primary, #303646);
+        --border-secondary: var(--color-border-secondary, #232836);
+        --ring-primary: var(--color-ring-primary, #818cf8);
+        --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-sans-eff);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      max-width: 920px;
+      margin: 0 auto;
+    }
+
+    /* Top bar */
+    .header {
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid var(--border-secondary);
+      flex-shrink: 0;
+      background: var(--bg-primary);
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--accent-grad);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #ffffff;
+      flex-shrink: 0;
+      box-shadow: 0 2px 6px rgba(99, 102, 241, 0.32);
+    }
+
+    .app-title {
+      font-size: 14px;
+      font-weight: 650;
+      margin: 0;
+      white-space: nowrap;
+    }
+
+    .model-select {
+      height: 26px;
+      padding: 0 7px;
+      border-radius: 7px;
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      outline: none;
+    }
+
+    .model-select:focus {
+      border-color: var(--ring-primary);
+    }
+
+    /* Mode segmented switch */
+    .mode-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+    }
+
+    .mode-btn {
+      border: 1px solid transparent;
+      border-radius: 8px;
+      padding: 7px 10px;
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1px;
+      text-align: left;
+      transition: all 0.14s ease;
+    }
+
+    .mode-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .mode-btn.active {
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      border-color: var(--border-secondary);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    .mode-head {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+
+    .mode-btn.active .mode-head svg {
+      color: var(--text-info);
+    }
+
+    .mode-sub {
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      line-height: 1.3;
+    }
+
+    /* Main scrollable body */
+    .body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .body::-webkit-scrollbar { width: 6px; }
+    .body::-webkit-scrollbar-thumb {
+      background: var(--border-primary);
+      border-radius: 999px;
+    }
+
+    /* Composer Card */
+    .composer-card {
+      border: 1px solid var(--border-primary);
+      border-radius: 11px;
+      background: var(--bg-secondary);
+      overflow: hidden;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+
+    .composer-card:focus-within {
+      background: var(--bg-primary);
+      border-color: var(--ring-primary);
+      box-shadow: 0 0 0 3px var(--bg-info);
+    }
+
+    .draft-input {
+      width: 100%;
+      min-height: 92px;
+      max-height: 240px;
+      padding: 11px 12px 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 13px;
+      line-height: 1.55;
+      resize: vertical;
+      outline: none;
+    }
+
+    .draft-input::placeholder {
+      color: var(--text-tertiary);
+    }
+
+    .composer-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 10px 8px;
+      border-top: 1px solid var(--border-secondary);
+    }
+
+    .style-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .style-pill {
+      height: 23px;
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 11px;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .style-pill:hover {
+      border-color: var(--border-primary);
+      color: var(--text-primary);
+    }
+
+    .style-pill.active {
+      background: var(--bg-info);
+      color: var(--text-info);
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .composer-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      margin-left: auto;
+    }
+
+    .char-count {
+      font-size: 11px;
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 29px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      border-color: var(--border-primary);
+    }
+
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--accent-grad);
+      border-color: transparent;
+      color: #ffffff;
+      box-shadow: 0 2px 8px rgba(99, 102, 241, 0.25);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      opacity: 0.94;
+      background: var(--accent-grad);
+      border-color: transparent;
+    }
+
+    .btn-sm {
+      height: 25px;
+      padding: 0 8px;
+      font-size: 11.5px;
+      border-radius: 6px;
+    }
+
+    .btn-ghost {
+      border-color: transparent;
+      background: transparent;
+      color: var(--text-secondary);
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--bg-tertiary);
+      color: var(--text-primary);
+      border-color: var(--border-secondary);
+    }
+
+    /* Context Panel (Files + Deep History Scope) */
+    .panel {
+      border: 1px solid var(--border-secondary);
+      border-radius: 10px;
+      background: var(--bg-secondary);
+      padding: 10px 11px;
+      box-shadow: var(--card-shadow);
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 7px;
+    }
+
+    .panel-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .panel-title .sub {
+      font-weight: 400;
+      font-size: 11px;
+      color: var(--text-tertiary);
+    }
+
+    .chips-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .file-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 100%;
+      padding: 3px 7px;
+      border-radius: 6px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      font-size: 11.5px;
+      color: var(--text-primary);
+    }
+
+    .file-chip-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 210px;
+    }
+
+    .chip-x {
+      border: none;
+      background: transparent;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 13px;
+      line-height: 1;
+    }
+
+    .chip-x:hover {
+      color: var(--text-primary);
+    }
+
+    .empty-hint {
+      font-size: 11.5px;
+      color: var(--text-tertiary);
+    }
+
+    .picker-box {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .inline-row {
+      display: flex;
+      gap: 5px;
+    }
+
+    .text-input {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .text-input:focus {
+      border-color: var(--ring-primary);
+    }
+
+    .file-list {
+      max-height: 150px;
+      overflow-y: auto;
+      border: 1px solid var(--border-secondary);
+      border-radius: 7px;
+      background: var(--bg-primary);
+    }
+
+    .file-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 8px;
+      font-size: 11.5px;
+      cursor: pointer;
+      border-bottom: 1px solid var(--border-secondary);
+    }
+
+    .file-row:last-child { border-bottom: none; }
+    .file-row:hover { background: var(--bg-secondary); }
+    .file-row.selected { background: var(--bg-info); color: var(--text-info); font-weight: 500; }
+
+    .file-row-rel {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    /* Deep mode scope controls */
+    .scope-bar {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 3px;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      margin-bottom: 7px;
+    }
+
+    .scope-pill {
+      height: 23px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-secondary);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .scope-pill.active {
+      background: var(--bg-info);
+      color: var(--text-info);
+      font-weight: 600;
+    }
+
+    .select-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .select-input {
+      flex: 1 1 140px;
+      min-width: 110px;
+      height: 27px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 11.5px;
+      outline: none;
+    }
+
+    /* Result Review Card */
+    .result-card {
+      border: 1px solid var(--ring-primary);
+      border-radius: 11px;
+      background: var(--bg-secondary);
+      padding: 11px 12px;
+      box-shadow: 0 4px 16px rgba(99, 102, 241, 0.1);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .result-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .meta-badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-success);
+      color: var(--text-success);
+      font-weight: 600;
+    }
+
+    .result-editor {
+      width: 100%;
+      min-height: 150px;
+      max-height: 360px;
+      padding: 10px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border-primary);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font: inherit;
+      font-size: 12.5px;
+      line-height: 1.6;
+      resize: vertical;
+      outline: none;
+    }
+
+    .result-editor:focus {
+      border-color: var(--ring-primary);
+      box-shadow: 0 0 0 2px var(--bg-info);
+    }
+
+    .notes-box {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--bg-primary);
+      border: 1px solid var(--border-secondary);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .notes-box ul {
+      margin: 4px 0 0;
+      padding-left: 16px;
+    }
+
+    .notes-box li {
+      margin-bottom: 2px;
+    }
+
+    .ref-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 6px;
+      font-size: 11px;
+    }
+
+    .ref-item {
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-secondary);
+    }
+
+    .ref-tag {
+      display: inline-block;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--bg-info);
+      color: var(--text-info);
+      font-size: 10px;
+      font-weight: 600;
+      margin-right: 5px;
+    }
+
+    .result-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding-top: 4px;
+    }
+
+    .warn-box {
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: var(--bg-warning);
+      color: var(--text-warning);
+      font-size: 11.5px;
+    }
+
+    /* Loading indicator */
+    .loading-card {
+      border: 1px solid var(--border-secondary);
+      border-radius: 10px;
+      background: var(--bg-secondary);
+      padding: 16px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      border: 2.5px solid var(--border-primary);
+      border-top-color: var(--ring-primary);
+      animation: spin 0.8s linear infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .toast {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translate(-50%, 6px);
+      background: var(--text-primary);
+      color: var(--bg-primary);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 30;
+    }
+
+    .toast.show {
+      opacity: 0.96;
+      transform: translate(-50%, 0);
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="header">
+      <div class="topbar">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l2.2 6.2L20.5 11.5l-6.3 2.3L12 20l-2.2-6.2L3.5 11.5l6.3-2.3L12 3z"></path>
+            </svg>
+          </span>
+          <h1 class="app-title">Prompt Optimizer</h1>
+        </div>
+        <select id="modelSelect" class="model-select" aria-label="选择内置模型" title="选择用于优化的 Antigravity 内置模型">
+          <option value="flash_lite">flash_lite（最快）</option>
+          <option value="flash">flash（均衡）</option>
+          <option value="pro">pro（最强）</option>
+        </select>
+      </div>
+
+      <div class="mode-switch" role="tablist" aria-label="优化模式">
+        <button id="modeFast" class="mode-btn active" type="button" role="tab" aria-selected="true">
+          <span class="mode-head">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+            快速模式
+          </span>
+          <span class="mode-sub">仅看当前文件 + 输入草稿</span>
+        </button>
+        <button id="modeDeep" class="mode-btn" type="button" role="tab" aria-selected="false">
+          <span class="mode-head">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
+              <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"></path>
+            </svg>
+            深度模式
+          </span>
+          <span class="mode-sub">融合历史对话 + 文件 + 草稿</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="body">
+      <section class="composer-card">
+        <textarea
+          id="draftInput"
+          class="draft-input"
+          placeholder="输入你想优化的粗略提示词（至少 3 个字符），按 Ctrl+Enter 快速优化..."
+        ></textarea>
+        <div class="composer-footer">
+          <div id="stylePills" class="style-pills" role="radiogroup" aria-label="优化风格">
+            <button class="style-pill active" data-style="dev" type="button">工程开发</button>
+            <button class="style-pill" data-style="debug" type="button">排错调试</button>
+            <button class="style-pill" data-style="concise" type="button">精简精准</button>
+            <button class="style-pill" data-style="general" type="button">通用清晰</button>
+          </div>
+          <div class="composer-cta">
+            <span id="charCount" class="char-count">0 字</span>
+            <button id="optimizeBtn" class="btn btn-primary" type="button" disabled title="请输入至少 3 个字符再优化。">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l2.1 5.9L20 11l-5.9 2.1L12 19l-2.1-5.9L4 11l5.9-2.1L12 3z"></path>
+              </svg>
+              <span id="optimizeBtnText">优化提示词</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Files context panel -->
+      <section class="panel">
+        <div class="panel-head">
+          <span class="panel-title">
+            当前参考文件 <span id="fileCountSub" class="sub">(可选，最多 8 个)</span>
+          </span>
+          <button id="toggleFilePicker" class="btn btn-sm" type="button">+ 添加文件</button>
+        </div>
+        <div id="selectedFiles" class="chips-row">
+          <span class="empty-hint">未附加文件（不选也可直接优化）</span>
+        </div>
+
+        <div id="filePickerBox" class="picker-box hidden">
+          <div class="inline-row">
+            <input id="manualFileInput" class="text-input" type="text" placeholder="粘贴文件绝对/相对路径，回车添加..." />
+            <button id="addManualFileBtn" class="btn btn-sm" type="button">添加</button>
+          </div>
+          <div class="inline-row">
+            <input id="wsDirInput" class="text-input" type="text" placeholder="工作区目录（用于浏览文件）" />
+            <button id="scanWsBtn" class="btn btn-sm" type="button">扫描</button>
+          </div>
+          <input id="wsFilterInput" class="text-input" type="text" placeholder="按文件名筛选工作区文件..." />
+          <div id="wsFileList" class="file-list"></div>
+        </div>
+      </section>
+
+      <!-- Deep mode history scope panel -->
+      <section id="historyPanel" class="panel hidden">
+        <div class="panel-head">
+          <span class="panel-title">
+            历史对话范围 <span class="sub">(自动语义召回 + 近期轮次)</span>
+          </span>
+          <button id="previewHistoryBtn" class="btn btn-sm btn-ghost" type="button">预览命中历史</button>
+        </div>
+        <div class="scope-bar" role="radiogroup" aria-label="历史范围">
+          <button id="scopeAll" class="scope-pill" type="button">全部项目</button>
+          <button id="scopeProject" class="scope-pill active" type="button">单个项目</button>
+          <button id="scopeConv" class="scope-pill" type="button">单个对话</button>
+        </div>
+        <div id="historyPickers" class="select-row">
+          <select id="projectSelect" class="select-input" aria-label="选择项目"></select>
+          <select id="convSelect" class="select-input hidden" aria-label="选择对话"></select>
+        </div>
+        <div id="historyPreviewBox" class="ref-list hidden"></div>
+      </section>
+
+      <!-- Loading state -->
+      <section id="loadingCard" class="loading-card hidden">
+        <span class="spinner" aria-hidden="true"></span>
+        <div>
+          <div id="loadingTitle" style="font-weight: 600; color: var(--text-primary);">正在用内置模型优化提示词...</div>
+          <div id="loadingSub" style="font-size: 11.5px;">已用 0.0s · 临时会话用完会自动清理</div>
+        </div>
+      </section>
+
+      <!-- Error / Warning box -->
+      <div id="warnBox" class="warn-box hidden"></div>
+
+      <!-- Review & Edit Result Card -->
+      <section id="resultCard" class="result-card hidden">
+        <div class="result-head">
+          <div style="display: flex; align-items: center; gap: 7px;">
+            <span style="font-weight: 650; font-size: 13px;">优化结果（可直接修改）</span>
+            <span id="resultMetaBadge" class="meta-badge"></span>
+          </div>
+          <button id="reOptimizeBtn" class="btn btn-sm btn-ghost" type="button">重新优化</button>
+        </div>
+
+        <textarea id="resultEditor" class="result-editor"></textarea>
+
+        <div id="notesBox" class="notes-box hidden"></div>
+
+        <div id="usedRefsBox" class="notes-box hidden"></div>
+
+        <div class="result-actions">
+          <button id="sendToChatBtn" class="btn btn-primary hidden" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+            发送到当前对话
+          </button>
+          <button id="attachCtxBtn" class="btn hidden" type="button">附加为下条上下文</button>
+          <button id="copyResultBtn" class="btn" type="button">复制提示词</button>
+          <button id="useAsDraftBtn" class="btn btn-ghost" type="button" title="放回草稿区继续二次精修">继续二轮优化</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <!-- INLINE_SCRIPT -->
+</body>
+</html>
