@@ -179,6 +179,139 @@ class TestCoreOptimizer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 po.optimize_prompt(draft="hi", brain_dir=brain, client=fake)
 
+    def test_custom_model_profiles_and_http_providers(self) -> None:
+        class _FakeResp:
+            def __init__(self, body: dict[str, Any]) -> None:
+                self._raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            def read(self) -> bytes:
+                return self._raw
+            def __enter__(self) -> "_FakeResp":
+                return self
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        class _FakeOpener:
+            def __init__(self, reply_body: dict[str, Any]) -> None:
+                self.reply_body = reply_body
+                self.last_url = ""
+                self.last_headers: dict[str, str] = {}
+            def open(self, req: Any, timeout: float = 30.0) -> _FakeResp:
+                self.last_url = req.full_url
+                self.last_headers = dict(req.header_items())
+                return _FakeResp(self.reply_body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.json"
+            brain = root / "brain"
+
+            # Save OpenAI-compatible & Gemini profiles
+            po.upsert_model_profile(
+                {
+                    "name": "DeepSeek Chat",
+                    "provider": "openai_compatible",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "model": "deepseek-chat",
+                    "api_key": "sk-secret12345678",
+                },
+                config_path=cfg_path,
+            )
+            cfg = po.upsert_model_profile(
+                {
+                    "name": "Gemini Flash",
+                    "provider": "gemini",
+                    "model": "gemini-2.5-flash",
+                    "api_key": "AIzaSyTestKey9999",
+                },
+                config_path=cfg_path,
+            )
+            self.assertEqual(len(cfg["profiles"]), 2)
+
+            # Sanitized output hides raw API keys
+            safe = po.sanitize_config_for_ui(cfg)
+            self.assertNotIn("api_key", safe["profiles"][0])
+            self.assertEqual(safe["profiles"][0]["api_key_preview"], "sk-s••••5678")
+
+            # Editing without api_key preserves stored secret
+            po.upsert_model_profile(
+                {
+                    "id": "deepseek-chat",
+                    "name": "DeepSeek V3",
+                    "provider": "openai_compatible",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "model": "deepseek-chat",
+                    "api_key": "",
+                },
+                config_path=cfg_path,
+            )
+            reloaded = po.load_optimizer_config(cfg_path)
+            self.assertEqual(reloaded["profiles"][0]["api_key"], "sk-secret12345678")
+
+            # Bind Fast & Deep defaults
+            po.set_mode_profiles("deepseek-chat", "gemini-flash", config_path=cfg_path)
+            reloaded = po.load_optimizer_config(cfg_path)
+            self.assertEqual(reloaded["fast_profile"], "deepseek-chat")
+            self.assertEqual(reloaded["deep_profile"], "gemini-flash")
+
+            # Test OpenAI-compatible optimize_prompt routing (zero ConversationService needed!)
+            fake_oa = _FakeOpener(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "<OPTIMIZED_PROMPT>\n精修后的 DeepSeek 提示词\n</OPTIMIZED_PROMPT>\n<CHANGE_NOTES>\n- 补充了边界条件\n</CHANGE_NOTES>"
+                            }
+                        }
+                    ]
+                }
+            )
+            offline_cs = po.ConversationServiceClient(ls_address="", csrf_token="")
+            res_oa = po.optimize_prompt(
+                draft="帮我写个登录接口",
+                mode="fast",
+                profile_id="deepseek-chat",
+                config_path=cfg_path,
+                brain_dir=brain,
+                client=offline_cs,
+                http_opener=fake_oa,  # type: ignore[arg-type]
+            )
+            self.assertEqual(res_oa.optimized_prompt, "精修后的 DeepSeek 提示词")
+            self.assertEqual(res_oa.model, "DeepSeek V3")
+            self.assertTrue(fake_oa.last_url.endswith("/chat/completions"))
+
+            # Test Gemini REST provider
+            fake_gem = _FakeOpener(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": "<OPTIMIZED_PROMPT>\n精修后的 Gemini 提示词\n</OPTIMIZED_PROMPT>"
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+            res_gem = po.optimize_prompt(
+                draft="帮我写个登录接口",
+                mode="fast",
+                profile_id="gemini-flash",
+                config_path=cfg_path,
+                brain_dir=brain,
+                client=offline_cs,
+                http_opener=fake_gem,  # type: ignore[arg-type]
+            )
+            self.assertEqual(res_gem.optimized_prompt, "精修后的 Gemini 提示词")
+            self.assertIn("models/gemini-2.5-flash:generateContent", fake_gem.last_url)
+
+            # Deleting bound profile resets default back to builtin
+            po.delete_model_profile("deepseek-chat", config_path=cfg_path)
+            after_del = po.load_optimizer_config(cfg_path)
+            self.assertEqual(after_del["fast_profile"], "builtin")
+
 
 class TestMcpServerAndManifest(unittest.TestCase):
     ALLOWED_KEYS = {

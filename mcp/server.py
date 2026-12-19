@@ -87,6 +87,7 @@ TOOLS: list[dict[str, Any]] = [
                 "draft": {"type": "string"},
                 "mode": {"type": "string", "enum": ["fast", "deep"]},
                 "model": {"type": "string", "enum": ["flash_lite", "flash", "pro"]},
+                "profile_id": {"type": "string"},
                 "style": {"type": "string", "enum": ["dev", "debug", "concise", "general"]},
                 "files": {"type": "array", "items": {"type": "string"}},
                 "workspace_dir": {"type": "string"},
@@ -95,6 +96,64 @@ TOOLS: list[dict[str, Any]] = [
                 "conversation_id": {"type": "string"},
             },
             "required": ["draft"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "po_save_profile",
+        "title": "Save custom model profile (app)",
+        "description": "Add or update a custom OpenAI-compatible or Gemini model profile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "provider": {"type": "string", "enum": ["openai_compatible", "gemini"]},
+                "base_url": {"type": "string"},
+                "model": {"type": "string"},
+                "api_key": {"type": "string"},
+                "clear_api_key": {"type": "boolean"},
+            },
+            "required": ["model"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "po_delete_profile",
+        "title": "Delete custom model profile (app)",
+        "description": "Remove a saved custom model profile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "po_set_mode_profiles",
+        "title": "Bind Fast/Deep default model profiles (app)",
+        "description": "Set default model profile IDs for Fast and Deep modes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fast_profile": {"type": "string"},
+                "deep_profile": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "po_test_profile",
+        "title": "Test custom model connectivity (app)",
+        "description": "Send a tiny ping to verify a custom model profile works.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
             "additionalProperties": False,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -227,10 +286,12 @@ class PromptOptimizerMcpApp:
         brain_dir: Path,
         ui_html_path: Path,
         client: Optional[po.ConversationServiceClient] = None,
+        config_path: Optional[Path] = None,
     ) -> None:
         self.brain_dir = brain_dir
         self.ui_html_path = ui_html_path
         self.client = client or po.ConversationServiceClient()
+        self.config_path = config_path or po.default_config_path()
 
     def _read_ui_html(self) -> str:
         override = os.environ.get("AGY_PROMPT_OPTIMIZER_UI_HTML", "").strip()
@@ -301,6 +362,7 @@ class PromptOptimizerMcpApp:
             else [c for c in all_convs if c.get("project_id") == active_pid]
         )
 
+        cfg = po.sanitize_config_for_ui(po.load_optimizer_config(self.config_path))
         structured = {
             "draft": draft,
             "mode": mode,
@@ -315,6 +377,7 @@ class PromptOptimizerMcpApp:
             "projects": projects,
             "conversations": scoped_convs[:50],
             "serviceReady": self.client.is_configured,
+            "modelConfig": cfg,
             "warnings": warnings,
         }
         return {
@@ -334,6 +397,7 @@ class PromptOptimizerMcpApp:
         draft = str(args.get("draft") or "")
         mode = str(args.get("mode") or "fast").strip().lower()
         model = str(args.get("model") or "").strip().lower() or None
+        profile_id = str(args.get("profile_id") or "").strip() or None
         style = str(args.get("style") or "dev").strip().lower()
         files = [str(f) for f in (args.get("files") or []) if str(f).strip()]
         ws_str = str(args.get("workspace_dir") or "").strip()
@@ -354,6 +418,8 @@ class PromptOptimizerMcpApp:
             conversation_id=conversation_id,
             brain_dir=self.brain_dir,
             client=self.client,
+            profile_id=profile_id,
+            config_path=self.config_path,
         )
         structured = {
             "optimizedPrompt": res.optimized_prompt,
@@ -374,6 +440,55 @@ class PromptOptimizerMcpApp:
                 }
             ],
             "structuredContent": structured,
+        }
+
+    def _tool_po_save_profile(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = po.upsert_model_profile(
+            args,
+            config_path=self.config_path,
+            clear_api_key=bool(args.get("clear_api_key", False)),
+        )
+        safe = po.sanitize_config_for_ui(cfg)
+        return {
+            "content": [{"type": "text", "text": f"Saved profile ({len(safe['profiles'])} total)."}],
+            "structuredContent": {"modelConfig": safe},
+        }
+
+    def _tool_po_delete_profile(self, args: dict[str, Any]) -> dict[str, Any]:
+        pid = str(args.get("id") or "").strip()
+        cfg = po.delete_model_profile(pid, config_path=self.config_path)
+        safe = po.sanitize_config_for_ui(cfg)
+        return {
+            "content": [{"type": "text", "text": f"Deleted profile '{pid}'."}],
+            "structuredContent": {"modelConfig": safe},
+        }
+
+    def _tool_po_set_mode_profiles(self, args: dict[str, Any]) -> dict[str, Any]:
+        cfg = po.set_mode_profiles(
+            fast_profile=args.get("fast_profile"),
+            deep_profile=args.get("deep_profile"),
+            config_path=self.config_path,
+        )
+        safe = po.sanitize_config_for_ui(cfg)
+        return {
+            "content": [{"type": "text", "text": "Updated Fast/Deep default profiles."}],
+            "structuredContent": {"modelConfig": safe},
+        }
+
+    def _tool_po_test_profile(self, args: dict[str, Any]) -> dict[str, Any]:
+        import time as _time
+
+        pid = str(args.get("id") or "").strip()
+        cfg = po.load_optimizer_config(self.config_path)
+        prof = next((p for p in cfg["profiles"] if p["id"] == pid), None)
+        if prof is None:
+            raise LookupError(f"未找到模型配置: {pid}")
+        t0 = _time.perf_counter()
+        reply = po.call_custom_model(prof, "请只回复 OK", timeout=20.0)
+        sec = round(_time.perf_counter() - t0, 2)
+        return {
+            "content": [{"type": "text", "text": f"Connected in {sec}s: {reply[:40]}"}],
+            "structuredContent": {"ok": True, "elapsedSec": sec, "preview": reply[:60]},
         }
 
     def _tool_po_prepare_prompt(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -573,6 +688,10 @@ class PromptOptimizerMcpApp:
         handlers = {
             "open_prompt_optimizer": self._tool_open_prompt_optimizer,
             "po_optimize": self._tool_po_optimize,
+            "po_save_profile": self._tool_po_save_profile,
+            "po_delete_profile": self._tool_po_delete_profile,
+            "po_set_mode_profiles": self._tool_po_set_mode_profiles,
+            "po_test_profile": self._tool_po_test_profile,
             "po_prepare_prompt": self._tool_po_prepare_prompt,
             "po_poll_result": self._tool_po_poll_result,
             "po_list_files": self._tool_po_list_files,

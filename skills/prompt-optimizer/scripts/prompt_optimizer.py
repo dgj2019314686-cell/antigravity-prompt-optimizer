@@ -35,6 +35,8 @@ DEFAULT_DEEP_MODEL = "flash"
 VALID_MODELS = ("flash_lite", "flash", "pro")
 VALID_MODES = ("fast", "deep")
 VALID_STYLES = ("dev", "debug", "concise", "general")
+VALID_PROVIDERS = ("openai_compatible", "gemini")
+BUILTIN_PROFILE_ID = "builtin"
 
 MAX_FILE_CHARS = 6000
 MAX_TOTAL_FILE_CHARS = 18000
@@ -163,6 +165,313 @@ def default_prompt_search_db() -> Path:
         / "cache"
         / "prompt_search.sqlite3"
     )
+
+
+def default_config_path() -> Path:
+    override = os.environ.get("AGY_PROMPT_OPTIMIZER_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return (
+        Path.home()
+        / ".gemini"
+        / "antigravity"
+        / "cache"
+        / "prompt_optimizer_config.json"
+    )
+
+
+def mask_api_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "•" * len(k)
+    return f"{k[:4]}••••{k[-4:]}"
+
+
+def load_optimizer_config(config_path: Optional[Path] = None) -> dict[str, Any]:
+    """Load local custom model profiles & fast/deep defaults."""
+    path = config_path or default_config_path()
+    default_cfg: dict[str, Any] = {
+        "fast_profile": BUILTIN_PROFILE_ID,
+        "deep_profile": BUILTIN_PROFILE_ID,
+        "profiles": [],
+    }
+    if not path.is_file():
+        return default_cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_cfg
+    except (OSError, json.JSONDecodeError):
+        return default_cfg
+
+    profiles: list[dict[str, Any]] = []
+    for item in raw.get("profiles") or []:
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid or pid == BUILTIN_PROFILE_ID:
+            continue
+        provider = str(item.get("provider") or "openai_compatible").strip()
+        if provider not in VALID_PROVIDERS:
+            provider = "openai_compatible"
+        profiles.append(
+            {
+                "id": pid,
+                "name": str(item.get("name") or pid).strip(),
+                "provider": provider,
+                "base_url": str(item.get("base_url") or "").strip(),
+                "model": str(item.get("model") or "").strip(),
+                "api_key": str(item.get("api_key") or "").strip(),
+            }
+        )
+
+    valid_ids = {BUILTIN_PROFILE_ID} | {p["id"] for p in profiles}
+    fast_p = str(raw.get("fast_profile") or BUILTIN_PROFILE_ID)
+    deep_p = str(raw.get("deep_profile") or BUILTIN_PROFILE_ID)
+    return {
+        "fast_profile": fast_p if fast_p in valid_ids else BUILTIN_PROFILE_ID,
+        "deep_profile": deep_p if deep_p in valid_ids else BUILTIN_PROFILE_ID,
+        "profiles": profiles,
+    }
+
+
+def save_optimizer_config(
+    cfg: dict[str, Any], config_path: Optional[Path] = None
+) -> Path:
+    path = config_path or default_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def sanitize_config_for_ui(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return config safe for UI/IPC without exposing raw API keys."""
+    safe_profiles = [
+        {
+            "id": p["id"],
+            "name": p["name"],
+            "provider": p["provider"],
+            "base_url": p["base_url"],
+            "model": p["model"],
+            "has_api_key": bool(p.get("api_key")),
+            "api_key_preview": mask_api_key(p.get("api_key", "")),
+        }
+        for p in cfg.get("profiles") or []
+    ]
+    return {
+        "fastProfile": cfg.get("fast_profile", BUILTIN_PROFILE_ID),
+        "deepProfile": cfg.get("deep_profile", BUILTIN_PROFILE_ID),
+        "profiles": safe_profiles,
+    }
+
+
+def upsert_model_profile(
+    profile: dict[str, Any],
+    config_path: Optional[Path] = None,
+    clear_api_key: bool = False,
+) -> dict[str, Any]:
+    """Add or update a custom model profile, preserving existing key if omitted."""
+    cfg = load_optimizer_config(config_path)
+    name = str(profile.get("name") or "").strip()
+    model = str(profile.get("model") or "").strip()
+    provider = str(profile.get("provider") or "openai_compatible").strip()
+    base_url = str(profile.get("base_url") or "").strip()
+    api_key = str(profile.get("api_key") or "").strip()
+    pid = str(profile.get("id") or "").strip()
+
+    if provider not in VALID_PROVIDERS:
+        raise ValueError(f"不支持的提供商类型: {provider}")
+    if not model:
+        raise ValueError("模型名称（model）不能为空。")
+    if provider == "openai_compatible" and not base_url:
+        raise ValueError("OpenAI 兼容接口必须填写 Base URL。")
+    if not name:
+        name = model
+    if not pid:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.lower()).strip("-") or "custom"
+        existing_ids = {p["id"] for p in cfg["profiles"]} | {BUILTIN_PROFILE_ID}
+        pid = slug
+        n = 2
+        while pid in existing_ids:
+            pid = f"{slug}-{n}"
+            n += 1
+    if pid == BUILTIN_PROFILE_ID:
+        raise ValueError("不能覆盖内置模型标识 'builtin'。")
+
+    existing = next((p for p in cfg["profiles"] if p["id"] == pid), None)
+    if existing is not None:
+        final_key = "" if clear_api_key else (api_key or existing.get("api_key", ""))
+        existing.update(
+            {
+                "name": name,
+                "provider": provider,
+                "base_url": base_url,
+                "model": model,
+                "api_key": final_key,
+            }
+        )
+    else:
+        cfg["profiles"].append(
+            {
+                "id": pid,
+                "name": name,
+                "provider": provider,
+                "base_url": base_url,
+                "model": model,
+                "api_key": "" if clear_api_key else api_key,
+            }
+        )
+
+    save_optimizer_config(cfg, config_path)
+    return cfg
+
+
+def delete_model_profile(
+    profile_id: str, config_path: Optional[Path] = None
+) -> dict[str, Any]:
+    cfg = load_optimizer_config(config_path)
+    cfg["profiles"] = [p for p in cfg["profiles"] if p["id"] != profile_id]
+    if cfg.get("fast_profile") == profile_id:
+        cfg["fast_profile"] = BUILTIN_PROFILE_ID
+    if cfg.get("deep_profile") == profile_id:
+        cfg["deep_profile"] = BUILTIN_PROFILE_ID
+    save_optimizer_config(cfg, config_path)
+    return cfg
+
+
+def set_mode_profiles(
+    fast_profile: Optional[str] = None,
+    deep_profile: Optional[str] = None,
+    config_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    cfg = load_optimizer_config(config_path)
+    valid_ids = {BUILTIN_PROFILE_ID} | {p["id"] for p in cfg["profiles"]}
+    if fast_profile is not None:
+        if fast_profile not in valid_ids:
+            raise ValueError(f"未知的快速模式模型配置: {fast_profile}")
+        cfg["fast_profile"] = fast_profile
+    if deep_profile is not None:
+        if deep_profile not in valid_ids:
+            raise ValueError(f"未知的深度模式模型配置: {deep_profile}")
+        cfg["deep_profile"] = deep_profile
+    save_optimizer_config(cfg, config_path)
+    return cfg
+
+
+def _is_local_url(url: str) -> bool:
+    low = url.lower()
+    return (
+        low.startswith("http://localhost")
+        or low.startswith("http://127.0.0.1")
+        or low.startswith("http://[::1]")
+    )
+
+
+def call_custom_model(
+    profile: dict[str, Any],
+    prompt_text: str,
+    timeout: float = 60.0,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> str:
+    """Invoke a user-configured OpenAI-compatible or Gemini REST model."""
+    provider = str(profile.get("provider") or "openai_compatible")
+    model = str(profile.get("model") or "").strip()
+    base_url = str(profile.get("base_url") or "").strip()
+    api_key = str(profile.get("api_key") or "").strip()
+
+    if provider == "gemini":
+        root = (
+            base_url.rstrip("/")
+            if base_url
+            else "https://generativelanguage.googleapis.com/v1beta"
+        )
+        if not api_key:
+            raise ValueError("Gemini API 模式需要填写 API Key。")
+        url = f"{root}/models/{model}:generateContent?key={api_key}"
+        payload: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+            "generationConfig": {"temperature": 0.3},
+        }
+        headers = {"Content-Type": "application/json"}
+    else:
+        if not base_url:
+            raise ValueError("请填写 OpenAI 兼容接口的 Base URL。")
+        if base_url.rstrip("/").endswith("/chat/completions"):
+            url = base_url.rstrip("/")
+        else:
+            url = base_url.rstrip("/") + "/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt_text}],
+            "temperature": 0.3,
+        }
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    eff_opener = opener
+    if eff_opener is None:
+        eff_opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if _is_local_url(url)
+            else urllib.request.build_opener()
+        )
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with eff_opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"模型接口返回 HTTP {exc.code}: {err_body or exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"连接模型接口失败: {exc}") from exc
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"模型接口返回非 JSON 响应: {exc}") from exc
+
+    if provider == "gemini":
+        cands = data.get("candidates") or []
+        if not cands:
+            raise RuntimeError(f"Gemini 未返回候选结果: {raw[:240]}")
+        parts = ((cands[0].get("content") or {}).get("parts")) or []
+        text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+    else:
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"模型未返回 choices: {raw[:240]}")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            text = "".join(
+                str(p.get("text") or "") if isinstance(p, dict) else str(p)
+                for p in content
+            ).strip()
+        else:
+            text = str(content or "").strip()
+
+    if not text:
+        raise RuntimeError("自定义模型返回了空内容，请检查模型名或配额。")
+    return text
 
 
 def _is_optimizer_ephemeral_prompt(text: str) -> bool:
@@ -1117,39 +1426,42 @@ def optimize_prompt(
     conversation_id: Optional[str] = None,
     brain_dir: Optional[Path] = None,
     client: Optional[ConversationServiceClient] = None,
+    profile_id: Optional[str] = None,
+    config_path: Optional[Path] = None,
+    http_opener: Optional[urllib.request.OpenerDirector] = None,
     timeout_sec: float = 65.0,
 ) -> OptimizationResult:
-    """Run Fast or Deep prompt optimization using Antigravity's built-in model."""
+    """Run Fast or Deep prompt optimization via built-in or custom model."""
     draft_clean = (draft or "").strip()
     if len(draft_clean) < MIN_DRAFT_CHARS:
         raise ValueError(f"请输入至少 {MIN_DRAFT_CHARS} 个字符再优化。")
 
     mode = mode if mode in VALID_MODES else "fast"
     style = style if style in VALID_STYLES else "dev"
-    eff_model = (
-        model
-        if model in VALID_MODELS
-        else (DEFAULT_DEEP_MODEL if mode == "deep" else DEFAULT_FAST_MODEL)
-    )
     brain = brain_dir or default_brain_dir()
-    cs = client or ConversationServiceClient()
-    if not cs.is_configured:
-        raise ConversationServiceError(
-            "未检测到 Antigravity 内置语言服务环境（ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN）。"
+
+    custom_profile: Optional[dict[str, Any]] = None
+    if profile_id and profile_id != BUILTIN_PROFILE_ID:
+        cfg = load_optimizer_config(config_path)
+        custom_profile = next(
+            (p for p in cfg["profiles"] if p["id"] == profile_id), None
         )
+        if custom_profile is None:
+            raise ValueError(f"未找到指定的自定义模型配置: {profile_id}")
 
     t0 = time.perf_counter()
     files, warnings = read_file_contexts(
         file_paths or [], workspace_dir=workspace_dir
     )
 
+    cs = client if client is not None else ConversationServiceClient()
     history: list[HistoryTurn] = []
     if mode == "deep":
         eff_pid = None if all_projects else (project_id if project_id is not None else (default_project_id() or None))
         history, hist_warnings = gather_history_context(
             draft=draft_clean,
             brain_dir=brain,
-            client=cs,
+            client=cs if cs.is_configured else None,
             project_id=eff_pid,
             all_projects=all_projects or (eff_pid is None),
             conversation_id=conversation_id,
@@ -1165,40 +1477,58 @@ def optimize_prompt(
         history=history,
     )
 
-    created = cs.call(
-        "CreateConversation",
-        {
-            "title": "[ephemeral] prompt-optimizer",
-            "model": eff_model,
-            "tags": ["prompt-optimizer-ephemeral"],
-            "prompt": [{"text": meta_prompt}],
-        },
-    )
-    temp_cid = str((created.get("conversation") or {}).get("id") or "")
-    if not temp_cid:
-        raise ConversationServiceError("CreateConversation 未返回有效的 conversation.id。")
+    if custom_profile is not None:
+        eff_model_label = custom_profile["name"] or custom_profile["model"]
+        reply = call_custom_model(
+            custom_profile,
+            meta_prompt,
+            timeout=timeout_sec,
+            opener=http_opener,
+        )
+    else:
+        eff_model_label = (
+            model
+            if model in VALID_MODELS
+            else (DEFAULT_DEEP_MODEL if mode == "deep" else DEFAULT_FAST_MODEL)
+        )
+        if not cs.is_configured:
+            raise ConversationServiceError(
+                "未检测到 Antigravity 内置语言服务环境（ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN）。"
+            )
+        created = cs.call(
+            "CreateConversation",
+            {
+                "title": "[ephemeral] prompt-optimizer",
+                "model": eff_model_label,
+                "tags": ["prompt-optimizer-ephemeral"],
+                "prompt": [{"text": meta_prompt}],
+            },
+        )
+        temp_cid = str((created.get("conversation") or {}).get("id") or "")
+        if not temp_cid:
+            raise ConversationServiceError("CreateConversation 未返回有效的 conversation.id。")
 
-    reply = ""
-    try:
-        deadline = time.perf_counter() + timeout_sec
-        run_state = ""
-        while time.perf_counter() < deadline:
-            time.sleep(0.4)
-            info = cs.call("GetConversation", {"conversationId": temp_cid})
-            run_state = str((info.get("state") or {}).get("runState") or "")
-            if run_state == "RUN_STATE_IDLE":
-                break
-        if run_state != "RUN_STATE_IDLE":
-            warnings.append(f"优化等待超时（{int(timeout_sec)}s），尝试读取已生成内容。")
-        reply = _read_final_planner_response(brain, temp_cid)
-    finally:
+        reply = ""
         try:
-            cs.call("DeleteConversation", {"conversationId": temp_cid})
-        except Exception as exc:
-            warnings.append(f"清理临时优化会话失败（{temp_cid[:8]}）: {exc}")
+            deadline = time.perf_counter() + timeout_sec
+            run_state = ""
+            while time.perf_counter() < deadline:
+                time.sleep(0.4)
+                info = cs.call("GetConversation", {"conversationId": temp_cid})
+                run_state = str((info.get("state") or {}).get("runState") or "")
+                if run_state == "RUN_STATE_IDLE":
+                    break
+            if run_state != "RUN_STATE_IDLE":
+                warnings.append(f"优化等待超时（{int(timeout_sec)}s），尝试读取已生成内容。")
+            reply = _read_final_planner_response(brain, temp_cid)
+        finally:
+            try:
+                cs.call("DeleteConversation", {"conversationId": temp_cid})
+            except Exception as exc:
+                warnings.append(f"清理临时优化会话失败（{temp_cid[:8]}）: {exc}")
 
     if not reply.strip():
-        raise RuntimeError("内置模型未返回有效优化结果，请重试或切换模型。")
+        raise RuntimeError("模型未返回有效优化结果，请重试或切换模型。")
 
     optimized, change_notes = parse_optimizer_output(reply)
     elapsed = round(time.perf_counter() - t0, 2)
@@ -1207,7 +1537,7 @@ def optimize_prompt(
         optimized_prompt=optimized,
         change_notes=change_notes,
         mode=mode,
-        model=eff_model,
+        model=eff_model_label,
         style=style,
         elapsed_sec=elapsed,
         used_files=[

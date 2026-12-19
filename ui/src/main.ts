@@ -46,6 +46,22 @@ interface UsedFileRef {
   truncated: boolean;
 }
 
+interface ModelProfileSummary {
+  id: string;
+  name: string;
+  provider: "openai_compatible" | "gemini";
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_preview: string;
+}
+
+interface ModelConfig {
+  fastProfile: string;
+  deepProfile: string;
+  profiles: ModelProfileSummary[];
+}
+
 interface InitPayload {
   draft?: string;
   mode?: OptMode;
@@ -60,6 +76,7 @@ interface InitPayload {
   projects?: ProjectItem[];
   conversations?: ConvItem[];
   serviceReady?: boolean;
+  modelConfig?: ModelConfig;
   warnings?: string[];
 }
 
@@ -77,11 +94,55 @@ interface OptimizePayload {
 
 const MIN_DRAFT = 3;
 
+const PRESETS: Record<
+  string,
+  { name: string; provider: "openai_compatible" | "gemini"; base_url: string; model: string }
+> = {
+  deepseek: {
+    name: "DeepSeek Chat",
+    provider: "openai_compatible",
+    base_url: "https://api.deepseek.com/v1",
+    model: "deepseek-chat",
+  },
+  siliconflow: {
+    name: "硅基流动 Qwen2.5",
+    provider: "openai_compatible",
+    base_url: "https://api.siliconflow.cn/v1",
+    model: "Qwen/Qwen2.5-7B-Instruct",
+  },
+  gemini: {
+    name: "Gemini 2.5 Flash",
+    provider: "gemini",
+    base_url: "https://generativelanguage.googleapis.com/v1beta",
+    model: "gemini-2.5-flash",
+  },
+  openrouter: {
+    name: "OpenRouter Flash",
+    provider: "openai_compatible",
+    base_url: "https://openrouter.ai/api/v1",
+    model: "google/gemini-2.5-flash",
+  },
+  ollama: {
+    name: "本地 Ollama",
+    provider: "openai_compatible",
+    base_url: "http://localhost:11434/v1",
+    model: "qwen2.5:7b",
+  },
+};
+
 const state = {
   mode: "fast" as OptMode,
   style: "dev" as OptStyle,
   model: "flash_lite" as OptModel,
-  modelManuallySet: false,
+  selectedProfileId: "builtin",
+  profileManuallyPicked: false,
+  modelConfig: {
+    fastProfile: "builtin",
+    deepProfile: "builtin",
+    profiles: [] as ModelProfileSummary[],
+  } as ModelConfig,
+  settingsOpen: false,
+  editingProfileId: "",
   files: [] as string[],
   filePickerOpen: false,
   workspaceDir: "",
@@ -132,7 +193,22 @@ function sleep(ms: number): Promise<void> {
 }
 
 const el = {
-  modelSelect: document.getElementById("modelSelect") as HTMLSelectElement,
+  profileSelect: document.getElementById("profileSelect") as HTMLSelectElement,
+  settingsToggle: document.getElementById("settingsToggle") as HTMLButtonElement,
+  settingsPanel: document.getElementById("settingsPanel") as HTMLElement,
+  closeSettingsBtn: document.getElementById("closeSettingsBtn") as HTMLButtonElement,
+  fastProfileSelect: document.getElementById("fastProfileSelect") as HTMLSelectElement,
+  deepProfileSelect: document.getElementById("deepProfileSelect") as HTMLSelectElement,
+  savedProfilesList: document.getElementById("savedProfilesList") as HTMLDivElement,
+  profileFormTitle: document.getElementById("profileFormTitle") as HTMLDivElement,
+  presetPills: document.getElementById("presetPills") as HTMLDivElement,
+  profName: document.getElementById("profName") as HTMLInputElement,
+  profProvider: document.getElementById("profProvider") as HTMLSelectElement,
+  profBaseUrl: document.getElementById("profBaseUrl") as HTMLInputElement,
+  profModel: document.getElementById("profModel") as HTMLInputElement,
+  profApiKey: document.getElementById("profApiKey") as HTMLInputElement,
+  cancelEditProfileBtn: document.getElementById("cancelEditProfileBtn") as HTMLButtonElement,
+  saveProfileBtn: document.getElementById("saveProfileBtn") as HTMLButtonElement,
   modeFast: document.getElementById("modeFast") as HTMLButtonElement,
   modeDeep: document.getElementById("modeDeep") as HTMLButtonElement,
   draftInput: document.getElementById("draftInput") as HTMLTextAreaElement,
@@ -244,17 +320,69 @@ function effectiveHistoryScope(): {
   };
 }
 
+function populateProfileSelect(sel: HTMLSelectElement, selectedVal: string): void {
+  sel.innerHTML = "";
+  const builtinOpt = document.createElement("option");
+  builtinOpt.value = "builtin";
+  builtinOpt.textContent = "Antigravity 内置模型（免配）";
+  sel.appendChild(builtinOpt);
+
+  for (const p of state.modelConfig.profiles) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.name} (${p.model})`;
+    sel.appendChild(opt);
+  }
+  const valid =
+    selectedVal === "builtin" ||
+    state.modelConfig.profiles.some((p) => p.id === selectedVal);
+  sel.value = valid ? selectedVal : "builtin";
+}
+
+function renderModelSettings(): void {
+  el.settingsPanel.classList.toggle("hidden", !state.settingsOpen);
+  populateProfileSelect(el.profileSelect, state.selectedProfileId);
+  populateProfileSelect(el.fastProfileSelect, state.modelConfig.fastProfile);
+  populateProfileSelect(el.deepProfileSelect, state.modelConfig.deepProfile);
+
+  const list = state.modelConfig.profiles;
+  if (!list.length) {
+    el.savedProfilesList.innerHTML = `<div class="empty-hint">暂无自定义模型（默认使用 Antigravity 内置模型）。可在下方添加 DeepSeek / 硅基流动 / Gemini / Ollama 等，实现 1–3 秒极速优化并自由切换模型。</div>`;
+  } else {
+    el.savedProfilesList.innerHTML = list
+      .map(
+        (p) => `
+        <div class="profile-row">
+          <div class="profile-info">
+            <div class="profile-name">${escapeHtml(p.name)}</div>
+            <div class="profile-meta">${escapeHtml(p.model)} · ${
+              p.has_api_key ? escapeHtml(p.api_key_preview) : "无 Key"
+            }</div>
+          </div>
+          <div class="profile-actions">
+            <button class="btn btn-sm btn-ghost" data-prof-action="test" data-prof-id="${escapeHtml(p.id)}" type="button">测试</button>
+            <button class="btn btn-sm btn-ghost" data-prof-action="edit" data-prof-id="${escapeHtml(p.id)}" type="button">编辑</button>
+            <button class="btn btn-sm btn-ghost" data-prof-action="delete" data-prof-id="${escapeHtml(p.id)}" type="button">删除</button>
+          </div>
+        </div>`,
+      )
+      .join("");
+  }
+
+  el.profileFormTitle.textContent = state.editingProfileId
+    ? `编辑模型：${state.editingProfileId}`
+    : "新增自定义模型";
+  el.cancelEditProfileBtn.classList.toggle("hidden", !state.editingProfileId);
+}
+
 function renderHeaderAndModes(): void {
   const isFast = state.mode === "fast";
   el.modeFast.classList.toggle("active", isFast);
   el.modeFast.setAttribute("aria-selected", String(isFast));
   el.modeDeep.classList.toggle("active", !isFast);
   el.modeDeep.setAttribute("aria-selected", String(!isFast));
-  el.modelSelect.value = state.model;
-  // Model dropdown only applies when direct ConversationService is available;
-  // in aux_pane target:"new" mode Antigravity uses the active project's built-in model.
-  el.modelSelect.classList.toggle("hidden", !state.serviceReady);
   el.historyPanel.classList.toggle("hidden", isFast);
+  renderModelSettings();
 
   for (const btn of el.stylePills.querySelectorAll<HTMLButtonElement>(".style-pill")) {
     btn.classList.toggle("active", btn.dataset.style === state.style);
@@ -485,6 +613,13 @@ function applyInitPayload(data: InitPayload | undefined): void {
   state.projects = data.projects ?? [];
   state.conversations = data.conversations ?? [];
   state.serviceReady = Boolean(data.serviceReady);
+  if (data.modelConfig) {
+    state.modelConfig = data.modelConfig;
+    state.selectedProfileId =
+      state.mode === "deep"
+        ? data.modelConfig.deepProfile
+        : data.modelConfig.fastProfile;
+  }
   if (data.warnings?.length) {
     el.warnBox.classList.remove("hidden");
     el.warnBox.textContent = data.warnings.join("；");
@@ -623,29 +758,38 @@ async function runOptimize(): Promise<void> {
   }
   if (state.optimizing) return;
 
+  const useCustomProfile = state.selectedProfileId !== "builtin";
+  const selectedProfObj = state.modelConfig.profiles.find(
+    (p) => p.id === state.selectedProfileId,
+  );
+  const activeLabel = useCustomProfile
+    ? selectedProfObj?.name || state.selectedProfileId
+    : "Antigravity 内置模型";
+
   state.optimizing = true;
   el.warnBox.classList.add("hidden");
   el.loadingCard.classList.remove("hidden");
   el.loadingTitle.textContent =
     state.mode === "deep"
-      ? "深度优化中（召回历史对话 + 内置模型）..."
-      : "快速优化中（内置模型改写）...";
+      ? `深度优化中（召回历史 + ${activeLabel}）...`
+      : `快速优化中（${activeLabel}）...`;
   const started = Date.now();
-  el.loadingSub.textContent = state.serviceReady
-    ? "已用 0.0s · 临时会话用完会自动清理"
-    : "已用 0.0s · 正在后台调用 Antigravity 内置模型";
+  const subSuffix = useCustomProfile
+    ? "直连自定义模型（无后台对话残留）"
+    : state.serviceReady
+      ? "临时会话用完会自动清理"
+      : "正在后台调用 Antigravity 内置模型";
+  el.loadingSub.textContent = `已用 0.0s · ${subSuffix}`;
   if (loadingTimer !== undefined) window.clearInterval(loadingTimer);
   loadingTimer = window.setInterval(() => {
     const sec = ((Date.now() - started) / 1000).toFixed(1);
-    el.loadingSub.textContent = state.serviceReady
-      ? `已用 ${sec}s · 临时会话用完会自动清理`
-      : `已用 ${sec}s · 正在后台调用 Antigravity 内置模型`;
+    el.loadingSub.textContent = `已用 ${sec}s · ${subSuffix}`;
   }, 200);
   renderComposerState();
 
   try {
     const hScope = effectiveHistoryScope();
-    if (!state.serviceReady) {
+    if (!useCustomProfile && !state.serviceReady) {
       await runOptimizeViaHostBridge(draft, hScope, started);
       return;
     }
@@ -656,6 +800,7 @@ async function runOptimize(): Promise<void> {
         draft,
         mode: state.mode,
         model: state.model,
+        profile_id: useCustomProfile ? state.selectedProfileId : "builtin",
         style: state.style,
         files: state.files,
         workspace_dir: state.workspaceDir,
@@ -806,23 +951,193 @@ function toggleFilePath(pathStr: string): void {
   renderFiles();
 }
 
+function resetProfileForm(): void {
+  state.editingProfileId = "";
+  el.profName.value = "";
+  el.profProvider.value = "openai_compatible";
+  el.profBaseUrl.value = "";
+  el.profModel.value = "";
+  el.profApiKey.value = "";
+  el.profApiKey.placeholder = "API Key（本地 Ollama 可留空）";
+  renderModelSettings();
+}
+
+async function saveProfileForm(): Promise<void> {
+  const name = el.profName.value.trim();
+  const provider = el.profProvider.value as "openai_compatible" | "gemini";
+  const base_url = el.profBaseUrl.value.trim();
+  const model = el.profModel.value.trim();
+  const api_key = el.profApiKey.value.trim();
+  if (!model) {
+    showToast("请填写模型 ID");
+    return;
+  }
+  el.saveProfileBtn.disabled = true;
+  try {
+    const res = await app.callServerTool({
+      name: "po_save_profile",
+      arguments: {
+        id: state.editingProfileId,
+        name: name || model,
+        provider,
+        base_url,
+        model,
+        api_key,
+      },
+    });
+    const sc = res.structuredContent as { modelConfig?: ModelConfig } | undefined;
+    if (res.isError || !sc?.modelConfig) {
+      const msg = res.content?.[0]?.type === "text" ? res.content[0].text : "保存失败";
+      showToast(msg);
+      return;
+    }
+    state.modelConfig = sc.modelConfig;
+    resetProfileForm();
+    showToast("模型配置已保存");
+  } catch (err) {
+    showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    el.saveProfileBtn.disabled = false;
+  }
+}
+
+async function saveModeDefaults(): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: "po_set_mode_profiles",
+      arguments: {
+        fast_profile: el.fastProfileSelect.value,
+        deep_profile: el.deepProfileSelect.value,
+      },
+    });
+    const sc = res.structuredContent as { modelConfig?: ModelConfig } | undefined;
+    if (sc?.modelConfig) {
+      state.modelConfig = sc.modelConfig;
+      if (!state.profileManuallyPicked) {
+        state.selectedProfileId =
+          state.mode === "deep"
+            ? sc.modelConfig.deepProfile
+            : sc.modelConfig.fastProfile;
+      }
+      renderModelSettings();
+      showToast("已更新模式默认模型");
+    }
+  } catch (err) {
+    showToast(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 // Event listeners
 el.modeFast.addEventListener("click", () => {
   state.mode = "fast";
-  if (!state.modelManuallySet) state.model = "flash_lite";
+  state.model = "flash_lite";
+  state.profileManuallyPicked = false;
+  state.selectedProfileId = state.modelConfig.fastProfile;
   renderHeaderAndModes();
 });
 
 el.modeDeep.addEventListener("click", () => {
   state.mode = "deep";
-  if (!state.modelManuallySet) state.model = "flash";
+  state.model = "flash";
+  state.profileManuallyPicked = false;
+  state.selectedProfileId = state.modelConfig.deepProfile;
   renderHeaderAndModes();
   if (!state.projects.length) void refreshHistoryList();
 });
 
-el.modelSelect.addEventListener("change", () => {
-  state.model = el.modelSelect.value as OptModel;
-  state.modelManuallySet = true;
+el.profileSelect.addEventListener("change", () => {
+  state.selectedProfileId = el.profileSelect.value;
+  state.profileManuallyPicked = true;
+});
+
+el.settingsToggle.addEventListener("click", () => {
+  state.settingsOpen = !state.settingsOpen;
+  renderModelSettings();
+});
+
+el.closeSettingsBtn.addEventListener("click", () => {
+  state.settingsOpen = false;
+  renderModelSettings();
+});
+
+el.fastProfileSelect.addEventListener("change", () => void saveModeDefaults());
+el.deepProfileSelect.addEventListener("change", () => void saveModeDefaults());
+el.saveProfileBtn.addEventListener("click", () => void saveProfileForm());
+el.cancelEditProfileBtn.addEventListener("click", () => resetProfileForm());
+
+el.presetPills.addEventListener("click", (ev) => {
+  const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-preset]");
+  if (!btn?.dataset.preset) return;
+  const preset = PRESETS[btn.dataset.preset];
+  if (!preset) return;
+  state.editingProfileId = "";
+  el.profName.value = preset.name;
+  el.profProvider.value = preset.provider;
+  el.profBaseUrl.value = preset.base_url;
+  el.profModel.value = preset.model;
+  el.profApiKey.value = "";
+  el.profApiKey.placeholder =
+    btn.dataset.preset === "ollama" ? "本地 Ollama 无需 API Key" : "请输入 API Key";
+  renderModelSettings();
+});
+
+el.savedProfilesList.addEventListener("click", (ev) => {
+  const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-prof-action]");
+  if (!btn) return;
+  const action = btn.dataset.profAction;
+  const pid = btn.dataset.profId ?? "";
+  const prof = state.modelConfig.profiles.find((p) => p.id === pid);
+
+  if (action === "edit" && prof) {
+    state.editingProfileId = prof.id;
+    el.profName.value = prof.name;
+    el.profProvider.value = prof.provider;
+    el.profBaseUrl.value = prof.base_url;
+    el.profModel.value = prof.model;
+    el.profApiKey.value = "";
+    el.profApiKey.placeholder = prof.has_api_key
+      ? `留空则保留原 Key (${prof.api_key_preview})`
+      : "可选 API Key";
+    renderModelSettings();
+  } else if (action === "delete") {
+    void (async () => {
+      const res = await app.callServerTool({
+        name: "po_delete_profile",
+        arguments: { id: pid },
+      });
+      const sc = res.structuredContent as { modelConfig?: ModelConfig } | undefined;
+      if (sc?.modelConfig) {
+        state.modelConfig = sc.modelConfig;
+        if (state.selectedProfileId === pid) state.selectedProfileId = "builtin";
+        if (state.editingProfileId === pid) resetProfileForm();
+        else renderModelSettings();
+        showToast("已删除模型配置");
+      }
+    })();
+  } else if (action === "test") {
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    void (async () => {
+      try {
+        const res = await app.callServerTool({
+          name: "po_test_profile",
+          arguments: { id: pid },
+        });
+        const sc = res.structuredContent as { ok?: boolean; elapsedSec?: number } | undefined;
+        if (res.isError || !sc?.ok) {
+          const msg = res.content?.[0]?.type === "text" ? res.content[0].text : "连通失败";
+          showToast(msg);
+        } else {
+          showToast(`连通成功 (${sc.elapsedSec}s)`);
+        }
+      } catch (err) {
+        showToast(`连通失败: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "测试";
+      }
+    })();
+  }
 });
 
 el.stylePills.addEventListener("click", (ev) => {
