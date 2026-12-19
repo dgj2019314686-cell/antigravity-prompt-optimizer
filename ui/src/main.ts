@@ -93,11 +93,43 @@ const state = {
   projects: [] as ProjectItem[],
   conversations: [] as ConvItem[],
   optimizing: false,
+  serviceReady: false,
   canMessage: false,
   canUpdateContext: false,
   initialized: false,
   lastResult: null as OptimizePayload | null,
 };
+
+// StandardSchemaV1 passthrough so custom Antigravity `_meta` keys in ui/message
+// results (e.g. `_meta["com.google.antigravity/message"].conversationId`) are preserved.
+const PASSTHROUGH_SCHEMA = {
+  "~standard": {
+    version: 1 as const,
+    vendor: "prompt-optimizer",
+    validate: (value: unknown) => ({ value }),
+  },
+};
+
+interface PreparePayload {
+  metaPrompt: string;
+  mode: OptMode;
+  style: OptStyle;
+  usedFiles: UsedFileRef[];
+  usedHistory: HistoryRef[];
+  warnings: string[];
+  canServerOptimize?: boolean;
+}
+
+interface PollPayload {
+  status: "running" | "done";
+  optimizedPrompt?: string;
+  changeNotes?: string[];
+  model?: string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
 
 const el = {
   modelSelect: document.getElementById("modelSelect") as HTMLSelectElement,
@@ -219,6 +251,9 @@ function renderHeaderAndModes(): void {
   el.modeDeep.classList.toggle("active", !isFast);
   el.modeDeep.setAttribute("aria-selected", String(!isFast));
   el.modelSelect.value = state.model;
+  // Model dropdown only applies when direct ConversationService is available;
+  // in aux_pane target:"new" mode Antigravity uses the active project's built-in model.
+  el.modelSelect.classList.toggle("hidden", !state.serviceReady);
   el.historyPanel.classList.toggle("hidden", isFast);
 
   for (const btn of el.stylePills.querySelectorAll<HTMLButtonElement>(".style-pill")) {
@@ -449,14 +484,136 @@ function applyInitPayload(data: InitPayload | undefined): void {
       : "project";
   state.projects = data.projects ?? [];
   state.conversations = data.conversations ?? [];
+  state.serviceReady = Boolean(data.serviceReady);
   if (data.warnings?.length) {
     el.warnBox.classList.remove("hidden");
     el.warnBox.textContent = data.warnings.join("；");
+  } else {
+    el.warnBox.classList.add("hidden");
   }
   renderAll();
 }
 
 let loadingTimer: number | undefined;
+
+async function runOptimizeViaHostBridge(
+  draft: string,
+  hScope: { project_id: string; all_projects: boolean; conversation_id: string },
+  startedMs: number,
+): Promise<void> {
+  // Step 1: Assemble Fast or Deep meta-prompt from local files & disk history
+  const prepRes = await app.callServerTool({
+    name: "po_prepare_prompt",
+    arguments: {
+      draft,
+      mode: state.mode,
+      style: state.style,
+      files: state.files,
+      workspace_dir: state.workspaceDir,
+      project_id: state.mode === "deep" ? hScope.project_id : "",
+      all_projects: state.mode === "deep" ? hScope.all_projects : false,
+      conversation_id: state.mode === "deep" ? hScope.conversation_id : "",
+    },
+  });
+  const prepared = prepRes.structuredContent as unknown as PreparePayload | undefined;
+  if (prepRes.isError || !prepared) {
+    const msg =
+      prepRes.content?.[0]?.type === "text" ? prepRes.content[0].text : "组装上下文失败";
+    el.warnBox.classList.remove("hidden");
+    el.warnBox.textContent = msg;
+    showToast("优化失败");
+    return;
+  }
+
+  // If in global full-page view without host `message` capability, let user copy the meta-prompt
+  if (!state.canMessage) {
+    state.lastResult = {
+      optimizedPrompt: prepared.metaPrompt,
+      changeNotes: [
+        "当前为左侧全局全屏页，宿主未开放内置对话通道。",
+        "建议从右侧辅助面板（+ → Prompt Optimizer）打开，即可自动调用内置模型并一键发送到当前对话。",
+        "下方已为你组装好包含参考文件与历史的优化请求，可直接复制使用。",
+      ],
+      mode: prepared.mode,
+      model: state.model,
+      style: prepared.style,
+      elapsedSec: Number(((Date.now() - startedMs) / 1000).toFixed(2)),
+      usedFiles: prepared.usedFiles,
+      usedHistory: prepared.usedHistory,
+      warnings: prepared.warnings,
+    };
+    el.resultEditor.value = prepared.metaPrompt;
+    renderResult();
+    showToast("请从右侧 + 面板打开以直接调用内置模型");
+    return;
+  }
+
+  // Step 2: Ask Antigravity host to run a background conversation in the same project
+  el.loadingTitle.textContent =
+    state.mode === "deep"
+      ? "深度优化中（已调用内置模型后台会话）..."
+      : "快速优化中（已调用内置模型后台会话）...";
+
+  const msgResp = (await app.request(
+    {
+      method: "ui/message",
+      params: {
+        role: "user",
+        content: [{ type: "text", text: prepared.metaPrompt }],
+        _meta: {
+          "com.google.antigravity/message": { target: "new" },
+        },
+      },
+    },
+    PASSTHROUGH_SCHEMA as never,
+  )) as {
+    isError?: boolean;
+    _meta?: Record<string, { conversationId?: string }>;
+  };
+
+  const bgCid = msgResp?._meta?.["com.google.antigravity/message"]?.conversationId;
+  if (msgResp?.isError || !bgCid) {
+    el.warnBox.classList.remove("hidden");
+    el.warnBox.textContent =
+      "宿主未能启动后台优化会话。请确认是从右侧辅助面板（+ → Prompt Optimizer）打开的。";
+    showToast("启动后台优化失败");
+    return;
+  }
+
+  // Step 3: Poll local transcript until PLANNER_RESPONSE finishes
+  const deadline = Date.now() + 75_000;
+  while (Date.now() < deadline) {
+    await sleep(600);
+    const pollRes = await app.callServerTool({
+      name: "po_poll_result",
+      arguments: { conversation_id: bgCid },
+    });
+    const polled = pollRes.structuredContent as unknown as PollPayload | undefined;
+    if (polled?.status === "done" && polled.optimizedPrompt) {
+      const elapsedSec = Number(((Date.now() - startedMs) / 1000).toFixed(2));
+      state.lastResult = {
+        optimizedPrompt: polled.optimizedPrompt,
+        changeNotes: polled.changeNotes ?? [],
+        mode: prepared.mode,
+        model: (polled.model as OptModel) || state.model,
+        style: prepared.style,
+        elapsedSec,
+        usedFiles: prepared.usedFiles,
+        usedHistory: prepared.usedHistory,
+        warnings: prepared.warnings,
+      };
+      el.resultEditor.value = polled.optimizedPrompt;
+      renderResult();
+      el.resultCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      showToast(`优化完成 (${elapsedSec}s)`);
+      return;
+    }
+  }
+
+  el.warnBox.classList.remove("hidden");
+  el.warnBox.textContent = `等待内置模型响应超时（后台会话 ${bgCid.slice(0, 8)}），请重试。`;
+  showToast("优化超时");
+}
 
 async function runOptimize(): Promise<void> {
   const draft = el.draftInput.value.trim();
@@ -471,19 +628,28 @@ async function runOptimize(): Promise<void> {
   el.loadingCard.classList.remove("hidden");
   el.loadingTitle.textContent =
     state.mode === "deep"
-      ? `深度优化中（召回历史 + ${state.model}）...`
-      : `快速优化中（${state.model}）...`;
+      ? "深度优化中（召回历史对话 + 内置模型）..."
+      : "快速优化中（内置模型改写）...";
   const started = Date.now();
-  el.loadingSub.textContent = "已用 0.0s · 临时会话用完会自动清理";
+  el.loadingSub.textContent = state.serviceReady
+    ? "已用 0.0s · 临时会话用完会自动清理"
+    : "已用 0.0s · 正在后台调用 Antigravity 内置模型";
   if (loadingTimer !== undefined) window.clearInterval(loadingTimer);
   loadingTimer = window.setInterval(() => {
     const sec = ((Date.now() - started) / 1000).toFixed(1);
-    el.loadingSub.textContent = `已用 ${sec}s · 临时会话用完会自动清理`;
+    el.loadingSub.textContent = state.serviceReady
+      ? `已用 ${sec}s · 临时会话用完会自动清理`
+      : `已用 ${sec}s · 正在后台调用 Antigravity 内置模型`;
   }, 200);
   renderComposerState();
 
   try {
     const hScope = effectiveHistoryScope();
+    if (!state.serviceReady) {
+      await runOptimizeViaHostBridge(draft, hScope, started);
+      return;
+    }
+
     const res = await app.callServerTool({
       name: "po_optimize",
       arguments: {

@@ -100,6 +100,41 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
+        "name": "po_prepare_prompt",
+        "title": "Prepare optimization prompt (app)",
+        "description": "Assemble Fast or Deep meta-prompt from files and local disk history.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "draft": {"type": "string"},
+                "mode": {"type": "string", "enum": ["fast", "deep"]},
+                "style": {"type": "string", "enum": ["dev", "debug", "concise", "general"]},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "workspace_dir": {"type": "string"},
+                "project_id": {"type": "string"},
+                "all_projects": {"type": "boolean"},
+                "conversation_id": {"type": "string"},
+            },
+            "required": ["draft"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "po_poll_result",
+        "title": "Poll background optimization result (app)",
+        "description": "Read the finished optimization reply from a background conversation transcript.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+            },
+            "required": ["conversation_id"],
+            "additionalProperties": False,
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "po_list_files",
         "title": "Search workspace files (app)",
         "description": "List text files under a workspace directory for the file picker.",
@@ -216,8 +251,13 @@ class PromptOptimizerMcpApp:
                 convs = self.client.list_conversations(project_id=None, include_archived=True)
             except po.ConversationServiceError as exc:
                 warnings.append(str(exc))
+                convs = po.discover_local_conversations(
+                    self.brain_dir, project_id=None, include_archived=True
+                )
         else:
-            warnings.append("未检测到 Antigravity 内置语言服务环境变量。")
+            convs = po.discover_local_conversations(
+                self.brain_dir, project_id=None, include_archived=True
+            )
         projects = _group_projects(convs)
         return convs, projects, warnings
 
@@ -334,6 +374,50 @@ class PromptOptimizerMcpApp:
                 }
             ],
             "structuredContent": structured,
+        }
+
+    def _tool_po_prepare_prompt(self, args: dict[str, Any]) -> dict[str, Any]:
+        draft = str(args.get("draft") or "")
+        mode = str(args.get("mode") or "fast").strip().lower()
+        style = str(args.get("style") or "dev").strip().lower()
+        files = [str(f) for f in (args.get("files") or []) if str(f).strip()]
+        ws_str = str(args.get("workspace_dir") or "").strip()
+        ws = Path(ws_str).expanduser() if ws_str else None
+        project_id = str(args.get("project_id") or "").strip() or None
+        all_projects = bool(args.get("all_projects", False))
+        conversation_id = str(args.get("conversation_id") or "").strip() or None
+
+        prepared = po.prepare_optimization_prompt(
+            draft=draft,
+            mode=mode,
+            style=style,
+            file_paths=files,
+            workspace_dir=ws,
+            project_id=project_id,
+            all_projects=all_projects,
+            conversation_id=conversation_id,
+            brain_dir=self.brain_dir,
+            client=self.client if self.client.is_configured else None,
+        )
+        prepared["canServerOptimize"] = self.client.is_configured
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"Prepared {mode} optimization prompt ({len(prepared['usedFiles'])} files, {len(prepared['usedHistory'])} history turns).",
+                }
+            ],
+            "structuredContent": prepared,
+        }
+
+    def _tool_po_poll_result(self, args: dict[str, Any]) -> dict[str, Any]:
+        cid = str(args.get("conversation_id") or "").strip()
+        if not cid:
+            raise ValueError("conversation_id is required.")
+        result = po.poll_conversation_result(self.brain_dir, cid)
+        return {
+            "content": [{"type": "text", "text": f"Poll {cid[:8]}: {result['status']}"}],
+            "structuredContent": result,
         }
 
     def _tool_po_list_files(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -489,6 +573,8 @@ class PromptOptimizerMcpApp:
         handlers = {
             "open_prompt_optimizer": self._tool_open_prompt_optimizer,
             "po_optimize": self._tool_po_optimize,
+            "po_prepare_prompt": self._tool_po_prepare_prompt,
+            "po_poll_result": self._tool_po_poll_result,
             "po_list_files": self._tool_po_list_files,
             "po_refresh_context": self._tool_po_refresh_context,
             "po_preview_history": self._tool_po_preview_history,

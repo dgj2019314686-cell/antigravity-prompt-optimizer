@@ -19,12 +19,14 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections import Counter
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -148,6 +150,131 @@ def default_brain_dir() -> Path:
     if override:
         return Path(override).expanduser()
     return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def default_prompt_search_db() -> Path:
+    override = os.environ.get("AGY_PROMPT_SEARCH_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return (
+        Path.home()
+        / ".gemini"
+        / "antigravity"
+        / "cache"
+        / "prompt_search.sqlite3"
+    )
+
+
+def _is_optimizer_ephemeral_prompt(text: str) -> bool:
+    head = (text or "").lstrip()
+    return head.startswith("[Prompt Optimizer]") or head.startswith(
+        "你是一位资深的 AI 编程与提示词工程专家。"
+    )
+
+
+def discover_local_conversations(
+    brain_dir: Path,
+    project_id: Optional[str] = None,
+    include_archived: bool = True,
+    prompt_search_db: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Discover conversations directly from local disk (zero ConversationService needed).
+
+    Enriches titles and project IDs from `~/.gemini/antigravity/cache/prompt_search.sqlite3`
+    when available, and scans `brain_dir/*/transcript.jsonl` for any additional chats.
+    """
+    cached_meta: dict[str, dict[str, Any]] = {}
+    db_path = prompt_search_db or default_prompt_search_db()
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT conversation_id, project_id, title, summary, archived, pinned, update_time
+                FROM conversations
+                """
+            ).fetchall()
+            conn.close()
+            for r in rows:
+                title = normalize_single_line(
+                    str(r["title"] or r["summary"] or "")
+                )
+                if len(title) > 80:
+                    title = title[:80] + "..."
+                cached_meta[r["conversation_id"]] = {
+                    "conversation_id": r["conversation_id"],
+                    "project_id": str(r["project_id"] or ""),
+                    "title": title or r["conversation_id"][:8],
+                    "archived": bool(r["archived"]),
+                    "pinned": bool(r["pinned"]),
+                    "update_time": str(r["update_time"] or ""),
+                }
+        except sqlite3.Error:
+            pass
+
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    # 1. Include cached conversations that still exist on disk
+    for cid, meta in cached_meta.items():
+        tp = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not tp.is_file():
+            continue
+        if not include_archived and meta["archived"]:
+            continue
+        if project_id and meta["project_id"] != project_id:
+            continue
+        seen.add(cid)
+        results.append(meta)
+
+    # 2. If not restricted to a specific project_id (or no cached project metadata),
+    # scan brain_dir directly for any interactive transcripts with USER_EXPLICIT prompts.
+    if brain_dir.is_dir() and not project_id:
+        for child in brain_dir.iterdir():
+            if not child.is_dir() or child.name in seen:
+                continue
+            tp = child / ".system_generated" / "logs" / "transcript.jsonl"
+            if not tp.is_file():
+                continue
+            first_prompt = ""
+            try:
+                with tp.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if '"USER_EXPLICIT"' not in line or '"USER_INPUT"' not in line:
+                            continue
+                        try:
+                            e = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if e.get("type") == "USER_INPUT" and e.get("source") == "USER_EXPLICIT":
+                            first_prompt = extract_user_request(e.get("content"))
+                            if first_prompt:
+                                break
+            except OSError:
+                continue
+            if not first_prompt or _is_optimizer_ephemeral_prompt(first_prompt):
+                continue
+            mtime_iso = datetime.fromtimestamp(
+                tp.stat().st_mtime, tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            title = normalize_single_line(first_prompt)
+            if len(title) > 64:
+                title = title[:64] + "..."
+            results.append(
+                {
+                    "conversation_id": child.name,
+                    "project_id": "",
+                    "title": title,
+                    "archived": False,
+                    "pinned": False,
+                    "update_time": mtime_iso,
+                }
+            )
+            seen.add(child.name)
+
+    results.sort(key=lambda c: c.get("update_time") or "", reverse=True)
+    return results
 
 
 def default_project_id() -> str:
@@ -278,10 +405,14 @@ class ConversationServiceClient:
         timeout: float = 15.0,
     ) -> None:
         self.addr = (
-            ls_address or os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+            os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+            if ls_address is None
+            else ls_address
         ).strip()
         self.token = (
-            csrf_token or os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+            os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+            if csrf_token is None
+            else csrf_token
         ).strip()
         self.timeout = timeout
         # Bypass system proxies (Clash/V2Ray) for localhost RPCs.
@@ -638,7 +769,18 @@ def gather_history_context(
                 include_archived=True,
             )
         except ConversationServiceError as exc:
-            warnings.append(f"读取历史对话列表失败: {exc}")
+            warnings.append(f"读取语言服务对话列表失败，已降级读取本地日志: {exc}")
+            convs = discover_local_conversations(
+                brain_dir,
+                project_id=None if all_projects else project_id,
+                include_archived=True,
+            )
+    else:
+        convs = discover_local_conversations(
+            brain_dir,
+            project_id=None if all_projects else project_id,
+            include_archived=True,
+        )
 
     if conversation_id:
         convs = [
@@ -741,7 +883,7 @@ def build_optimizer_meta_prompt(
     )
 
     sections: list[str] = [
-        "你是一位资深的 AI 编程与提示词工程专家。请把用户的原始草稿改写成一份清晰、可执行、上下文完整的高质量提示词，供用户审查微调后直接发送给 AI 助手。",
+        "[Prompt Optimizer] 你是一位资深的 AI 编程与提示词工程专家。请把用户的原始草稿改写成一份清晰、可执行、上下文完整的高质量提示词，供用户审查微调后直接发送给 AI 助手。",
         "",
         "【硬性要求】",
         "1. 严禁调用任何工具，直接完成改写并输出。",
@@ -809,6 +951,129 @@ def parse_optimizer_output(raw_reply: str) -> tuple[str, list[str]]:
             if cleaned:
                 notes.append(cleaned)
     return optimized, notes
+
+
+def poll_conversation_result(
+    brain_dir: Path,
+    conversation_id: str,
+) -> dict[str, Any]:
+    """Check if a background optimization conversation has finished its reply."""
+    tp = brain_dir / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tp.is_file():
+        return {"status": "running"}
+
+    last_idx = -1
+    last_entry: Optional[dict[str, Any]] = None
+    with tp.open("r", encoding="utf-8", errors="replace") as fh:
+        for idx, line in enumerate(fh):
+            if '"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("type") == "PLANNER_RESPONSE" and entry.get("content"):
+                last_idx = idx
+                last_entry = entry
+
+    if last_entry is None:
+        return {"status": "running"}
+
+    status = str(last_entry.get("status") or "").upper()
+    if status and status != "DONE":
+        return {"status": "running"}
+
+    raw_reply = str(last_entry.get("content") or "")
+    if "content" in (last_entry.get("truncated_fields") or []):
+        full_map = _read_jsonl_lines(
+            tp.with_name("transcript_full.jsonl"), {last_idx}
+        )
+        if last_idx in full_map and full_map[last_idx].get("content"):
+            raw_reply = str(full_map[last_idx]["content"])
+
+    if not raw_reply.strip():
+        return {"status": "running"}
+
+    optimized, notes = parse_optimizer_output(raw_reply)
+    return {
+        "status": "done",
+        "optimizedPrompt": optimized,
+        "changeNotes": notes,
+        "model": str(last_entry.get("model") or "built-in"),
+    }
+
+
+def prepare_optimization_prompt(
+    draft: str,
+    mode: str = "fast",
+    style: str = "dev",
+    file_paths: Optional[list[str]] = None,
+    workspace_dir: Optional[Path] = None,
+    project_id: Optional[str] = None,
+    all_projects: bool = False,
+    conversation_id: Optional[str] = None,
+    brain_dir: Optional[Path] = None,
+    client: Optional[ConversationServiceClient] = None,
+) -> dict[str, Any]:
+    """Build the meta-prompt + context metadata without calling ConversationService."""
+    draft_clean = (draft or "").strip()
+    if len(draft_clean) < MIN_DRAFT_CHARS:
+        raise ValueError(f"请输入至少 {MIN_DRAFT_CHARS} 个字符再优化。")
+
+    mode = mode if mode in VALID_MODES else "fast"
+    style = style if style in VALID_STYLES else "dev"
+    brain = brain_dir or default_brain_dir()
+
+    files, warnings = read_file_contexts(
+        file_paths or [], workspace_dir=workspace_dir
+    )
+    history: list[HistoryTurn] = []
+    if mode == "deep":
+        eff_pid = None if all_projects else (project_id if project_id is not None else (default_project_id() or None))
+        history, hist_warnings = gather_history_context(
+            draft=draft_clean,
+            brain_dir=brain,
+            client=client,
+            project_id=eff_pid,
+            all_projects=all_projects or (eff_pid is None),
+            conversation_id=conversation_id,
+            file_hints=[f.display_name for f in files],
+        )
+        warnings.extend(hist_warnings)
+
+    meta_prompt = build_optimizer_meta_prompt(
+        draft=draft_clean,
+        mode=mode,
+        style=style,
+        files=files,
+        history=history,
+    )
+    return {
+        "metaPrompt": meta_prompt,
+        "mode": mode,
+        "style": style,
+        "usedFiles": [
+            {
+                "path": f.path,
+                "display_name": f.display_name,
+                "total_chars": f.total_chars,
+                "truncated": f.truncated,
+            }
+            for f in files
+        ],
+        "usedHistory": [
+            {
+                "conversation_id": h.conversation_id,
+                "title": h.title,
+                "step_index": h.step_index,
+                "short_time": format_short_time(h.created_at),
+                "reason": h.reason,
+                "preview": normalize_single_line(h.user_prompt)[:120],
+            }
+            for h in history
+        ],
+        "warnings": warnings,
+    }
 
 
 def _read_final_planner_response(brain_dir: Path, conversation_id: str) -> str:
@@ -880,7 +1145,7 @@ def optimize_prompt(
 
     history: list[HistoryTurn] = []
     if mode == "deep":
-        eff_pid = project_id if project_id is not None else (default_project_id() or None)
+        eff_pid = None if all_projects else (project_id if project_id is not None else (default_project_id() or None))
         history, hist_warnings = gather_history_context(
             draft=draft_clean,
             brain_dir=brain,

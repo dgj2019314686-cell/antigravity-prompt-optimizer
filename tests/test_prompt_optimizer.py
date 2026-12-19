@@ -238,6 +238,78 @@ class TestMcpServerAndManifest(unittest.TestCase):
             self.assertEqual(sc["optimizedPrompt"], "优化后的提示词")
             self.assertEqual(sc["model"], "flash_lite")
 
+            # Disk-only prepare + poll flow (zero ConversationService env vars)
+            offline_client = po.ConversationServiceClient(ls_address="", csrf_token="")
+            offline_srv = mcp_server.PromptOptimizerMcpApp(brain, ui_html, client=offline_client)
+            _write_jsonl(
+                brain / "disk-hist-1" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-12-19T01:00:00Z",
+                        "content": "<USER_REQUEST>\n我们用 SQLite 做本地索引缓存\n</USER_REQUEST>",
+                    }
+                ],
+            )
+            prep = offline_srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "po_prepare_prompt",
+                        "arguments": {
+                            "draft": "帮我优化一下数据库缓存性能",
+                            "mode": "deep",
+                            "all_projects": True,
+                        },
+                    },
+                }
+            )
+            assert prep is not None
+            psc = prep["result"]["structuredContent"]
+            self.assertIn("[Prompt Optimizer]", psc["metaPrompt"])
+            self.assertGreaterEqual(len(psc["usedHistory"]), 1)
+
+            # Poll running -> done
+            poll_running = offline_srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "po_poll_result", "arguments": {"conversation_id": "bg-999"}},
+                }
+            )
+            assert poll_running is not None
+            self.assertEqual(poll_running["result"]["structuredContent"]["status"], "running")
+
+            _write_jsonl(
+                brain / "bg-999" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "model": "gemini-4-flash",
+                        "content": "<OPTIMIZED_PROMPT>\n优化后的缓存需求\n</OPTIMIZED_PROMPT>\n<CHANGE_NOTES>\n- 结合了 SQLite 缓存上下文\n</CHANGE_NOTES>",
+                    }
+                ],
+            )
+            poll_done = offline_srv.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "po_poll_result", "arguments": {"conversation_id": "bg-999"}},
+                }
+            )
+            assert poll_done is not None
+            dsc = poll_done["result"]["structuredContent"]
+            self.assertEqual(dsc["status"], "done")
+            self.assertEqual(dsc["optimizedPrompt"], "优化后的缓存需求")
+
     def test_plugin_manifest_and_bundle(self) -> None:
         manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertTrue(set(manifest.keys()).issubset(self.ALLOWED_KEYS))
